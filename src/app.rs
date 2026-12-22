@@ -654,6 +654,7 @@ struct App {
     last_content_height: u16,
     user_moved_selection: bool,
     pending_delete: Option<PathBuf>,
+    pending_open: Option<PathBuf>,
     is_deleting: bool,
     deletion_tx: Sender<DeletionResult>,
     deletion_rx: Receiver<DeletionResult>,
@@ -796,7 +797,7 @@ impl CacheStore {
                OR lower(replace(display_path, '/', '\')) LIKE lower(replace(?2, '/', '\')) ESCAPE '!'
             "#;
 
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         let sql = "
             DELETE FROM directory_cache
             WHERE display_path = ?1 OR display_path LIKE ?2 ESCAPE '!'
@@ -847,6 +848,7 @@ impl App {
             last_content_height: 10,
             user_moved_selection: false,
             pending_delete: None,
+            pending_open: None,
             is_deleting: false,
             deletion_tx,
             deletion_rx,
@@ -939,6 +941,8 @@ impl App {
 
         if self.pending_delete.is_some() {
             self.draw_delete_modal(frame);
+        } else if self.pending_open.is_some() {
+            self.draw_open_modal(frame);
         }
         self.draw_model_picker(frame);
         self.draw_permission_modal(frame);
@@ -1500,6 +1504,43 @@ impl App {
         }
     }
 
+    fn draw_open_modal(&self, frame: &mut Frame<'_>) {
+        let area = frame.area();
+        let popup_area = centered_rect(60, 25, area);
+
+        frame.render_widget(Clear, popup_area);
+
+        let name = self
+            .pending_open
+            .as_ref()
+            .and_then(|path| path.file_name())
+            .map(|name| platform::display_text(&name.to_string_lossy()))
+            .unwrap_or_else(|| "unknown".to_string());
+
+        let block = Block::default()
+            .title(" Confirm Open ")
+            .borders(Borders::ALL)
+            .border_style(Style::default().add_modifier(Modifier::BOLD));
+
+        let paragraph = Paragraph::new(format!(
+            "Are you sure you want to open this file?\n\n{}",
+            name
+        ))
+        .block(block)
+        .alignment(Alignment::Center);
+
+        frame.render_widget(paragraph, popup_area);
+
+        let hint_area = ratatui::layout::Rect {
+            x: popup_area.x + 2,
+            y: popup_area.y + popup_area.height.saturating_sub(2),
+            width: popup_area.width.saturating_sub(4),
+            height: 1,
+        };
+        let hint = Paragraph::new("Enter to open | Esc to cancel").alignment(Alignment::Center);
+        frame.render_widget(hint, hint_area);
+    }
+
     fn summary_line(&self) -> Line<'static> {
         match self.view {
             View::Drives => {
@@ -1644,6 +1685,15 @@ impl App {
             return Ok(true);
         }
 
+        if self.pending_open.is_some() {
+            match key.code {
+                KeyCode::Enter => self.confirm_open(),
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('q') => self.cancel_open(),
+                _ => {}
+            }
+            return Ok(true);
+        }
+
         if self.chat.model_picker.is_some() {
             self.handle_model_picker_key(key);
             return Ok(true);
@@ -1693,6 +1743,7 @@ impl App {
 
     fn handle_mouse(&mut self, mouse: MouseEvent) {
         if self.pending_delete.is_some()
+            || self.pending_open.is_some()
             || self.chat.permission.is_some()
             || self.chat.model_picker.is_some()
         {
@@ -2671,9 +2722,11 @@ impl App {
                     if let Some(entry) = self.entries.get(index) {
                         if entry.kind.can_enter() {
                             self.navigate_to(entry.path.clone());
+                        } else if entry.kind == EntryKind::File {
+                            self.pending_open = Some(entry.path.clone());
                         } else {
                             self.status = format!(
-                                "{} is a {} and cannot be entered.",
+                                "{} is a {} and cannot be entered or opened.",
                                 entry.name,
                                 entry.kind.label()
                             );
@@ -2750,6 +2803,7 @@ impl App {
 
         if let Some(index) = self.entries_state.selected() {
             if let Some(entry) = self.entries.get(index) {
+                self.pending_open = None;
                 self.pending_delete = Some(entry.path.clone());
             }
         }
@@ -2810,6 +2864,28 @@ impl App {
         self.status = "Deletion cancelled.".to_string();
     }
 
+    fn confirm_open(&mut self) {
+        let Some(path) = self.pending_open.take() else {
+            return;
+        };
+
+        match platform::open_with_default_app(&path) {
+            Ok(()) => self.status = format!("Opening {}.", platform::display_path(&path)),
+            Err(error) => {
+                self.status = format!(
+                    "Failed to open {}: {}",
+                    platform::display_path(&path),
+                    error
+                );
+            }
+        }
+    }
+
+    fn cancel_open(&mut self) {
+        self.pending_open = None;
+        self.status = "Open cancelled.".to_string();
+    }
+
     fn show_drives(&mut self) {
         self.view = View::Drives;
         self.entries.clear();
@@ -2820,6 +2896,7 @@ impl App {
         self.drives_state = select_first(TableState::default(), self.drives.len());
         self.user_moved_selection = false;
         self.pending_delete = None;
+        self.pending_open = None;
         self.is_deleting = false;
         self.status = if self.drives.is_empty() {
             "No accessible drives were found.".to_string()
@@ -2844,6 +2921,7 @@ impl App {
         self.scan_progress = ScanProgress::default();
         self.user_moved_selection = false;
         self.pending_delete = None;
+        self.pending_open = None;
         self.is_deleting = false;
 
         let request_id = self.scan_generation.fetch_add(1, Ordering::Relaxed) + 1;

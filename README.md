@@ -1,11 +1,11 @@
 # Storage Analytics
 
-Lightweight Rust TUI for browsing disk usage on Windows and Linux, with an
-embedded OpenCode AI assistant.
+Lightweight Rust TUI for browsing disk usage on Windows, Linux, and macOS, with
+an embedded OpenCode AI assistant.
 
 ## What it does
 
-- Lists accessible Windows drives or Linux mounted filesystems with used, free, and total space.
+- Lists accessible Windows drives, Linux mounted filesystems, or macOS volumes with used, free, and total space.
 - Lets you enter a drive and inspect the folders and files inside it.
 - Computes folder sizes recursively, so each directory shows the size of all content below it.
 - Lets you keep drilling into subfolders to find large areas you may want to clean up.
@@ -75,7 +75,7 @@ variables:
 
 - `Up` / `Down` or `j` / `k`: move selection
 - `Home` / `End`, `PageUp` / `PageDown`: jump to the start/end or move by a page
-- `Enter`: open the selected drive or folder
+- `Enter`: open the selected drive or folder; for files, open with the default app after confirmation
 - `Backspace` or `Esc`: go up one level
 - `d`: return to the drive list
 - `r` / `R`: for folders, clear the current folder's cached sizes and rescan it from scratch; for the drive list, refresh the drives
@@ -86,8 +86,9 @@ variables:
 
 - Reparse points such as symlinks and junctions are shown, but not traversed, to avoid loops.
 - Linux discovers mount points from `/proc/self/mountinfo`, including `/` in containers, and omits virtual filesystems such as `/proc` and `/sys`.
+- macOS lists the root volume and mounted volumes under `/Volumes`, and skips virtual filesystems such as `devfs` and `autofs`.
 - Recursive totals stop at nested mount points, including bind mounts. Real mounts are marked `mount` and can be opened separately; virtual mounts are marked `virtual` and skipped. Deletion rejects mounted paths and directories containing mounts.
-- Linux cache keys preserve case-sensitive and non-UTF-8 paths. Control characters in names are escaped in the terminal.
+- Linux and macOS cache keys preserve case-sensitive and non-UTF-8 paths. Control characters in names are escaped in the terminal.
 - Some protected folders may report access errors. The scan still continues for the rest of the tree.
 - Large folders can take time to total; the UI stays responsive, shows partial sizes early, and scans sibling folders with a small worker pool.
 - Cached folder values are shown immediately as `(...cached)` and are then validated or recomputed in the background.
@@ -110,7 +111,7 @@ cargo run --locked -- /path/to/folder
 cargo run --locked -- --version
 ```
 
-Linux and Windows builds use the pinned Rust toolchain and committed `Cargo.lock`.
+Linux, macOS, and Windows builds use the pinned Rust toolchain and committed `Cargo.lock`.
 Deletion bypasses the recycle bin/trash; cancel the confirmation to keep an item.
 The AI chat requires OpenCode to be installed and configured (`opencode auth login`
 or an existing provider configuration). The analytics pane works without it.
@@ -166,7 +167,7 @@ permission. Currently only `Ermesoml` has that access. The **Linux minor release
 workflow can also be run manually from `main` to retry or recover missing releases.
 Retries reuse the same commit/version; uploaded assets are published together.
 
-CI tests Linux x86_64, Linux ARM64 and Windows. Pull requests cannot publish.
+CI tests Linux x86_64, Linux ARM64, macOS and Windows. Pull requests cannot publish.
 Keep contributor access at read/triage and accept contributions through pull
 requests: GitHub's native release UI also permits users with write access to
 create releases, and write users can change workflows. The checks here gate this

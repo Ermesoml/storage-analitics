@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise a real Linux TUI through a pseudo-terminal using disposable files."""
+"""Exercise the real TUI through a pseudo-terminal using disposable files."""
 import errno
 import fcntl
 import os
@@ -18,7 +18,7 @@ import time
 def smoke(binary):
     binary = Path(binary).resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="storage-analytics-smoke-") as directory:
-        work = Path(directory)
+        work = Path(directory).resolve()
         root = work / "fixture"
         nested = root / "nested"
         nested.mkdir(parents=True)
@@ -93,7 +93,7 @@ def smoke(binary):
         with sqlite3.connect(work / "storage_analytics_cache.sqlite3") as cache:
             rows = cache.execute("SELECT display_path, recursive_size FROM directory_cache").fetchall()
         assert any(path == str(nested) and size == 4097 for path, size in rows)
-    print("Linux TUI smoke passed: scanning, folder navigation, refresh, cache and quit.")
+    print("TUI smoke passed: scanning, folder navigation, refresh, cache and quit.")
 
 
 if __name__ == "__main__":

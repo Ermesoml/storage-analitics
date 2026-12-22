@@ -1,8 +1,8 @@
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod app;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod opencode;
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod platform;
 
 const VERSION: &str = match option_env!("STORAGE_ANALYTICS_VERSION") {
@@ -10,7 +10,7 @@ const VERSION: &str = match option_env!("STORAGE_ANALYTICS_VERSION") {
     None => env!("CARGO_PKG_VERSION"),
 };
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = std::env::args_os().skip(1);
     let initial_path = match args.next() {
@@ -39,8 +39,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     app::run(initial_path)
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "linux")))]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 fn main() {
-    eprintln!("Storage Analytics {VERSION} supports Windows and Linux.");
+    eprintln!("Storage Analytics {VERSION} supports Windows, Linux, and macOS.");
     std::process::exit(1);
 }

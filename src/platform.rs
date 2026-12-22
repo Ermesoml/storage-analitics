@@ -6,11 +6,15 @@ use std::{
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 #[cfg(target_os = "windows")]
 mod windows;
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux::discover_drives;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::discover_drives;
 #[cfg(target_os = "windows")]
 pub(crate) use windows::discover_drives;
 
@@ -41,6 +45,8 @@ impl ScanPolicy {
     pub(crate) fn new(path: &Path) -> io::Result<Self> {
         #[cfg(target_os = "linux")]
         let mounts = linux::mount_boundaries()?;
+        #[cfg(target_os = "macos")]
+        let mounts = macos::mount_boundaries()?;
         #[cfg(target_os = "windows")]
         let mounts = BTreeMap::new();
         let policy = Self::from_mounts(mounts);
@@ -89,7 +95,7 @@ pub(crate) fn is_link(metadata: &fs::Metadata) -> bool {
     {
         windows::is_link(metadata)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         metadata.file_type().is_symlink()
     }
@@ -100,7 +106,7 @@ pub(crate) fn metadata_fingerprint(metadata: &fs::Metadata) -> [u64; 8] {
     {
         windows::metadata_fingerprint(metadata)
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         use std::os::unix::fs::MetadataExt;
         [
@@ -128,6 +134,38 @@ pub(crate) fn normalize_path_key(path: &Path) -> String {
             blake3::hash(path.as_os_str().as_encoded_bytes())
         )
     }
+    #[cfg(target_os = "macos")]
+    {
+        format!(
+            "macos:{}",
+            blake3::hash(path.as_os_str().as_encoded_bytes())
+        )
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub(crate) fn open_with_default_app(path: &Path) -> io::Result<()> {
+    std::process::Command::new("cmd")
+        .args(["/C", "start", ""])
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn open_with_default_app(path: &Path) -> io::Result<()> {
+    std::process::Command::new("xdg-open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn open_with_default_app(path: &Path) -> io::Result<()> {
+    std::process::Command::new("open")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
 }
 
 // Linux permits control characters in names; do not emit terminal escape sequences.

@@ -3,8 +3,8 @@ use serde_json::json;
 
 use super::*;
 
-#[cfg(target_os = "linux")]
-mod linux {
+#[cfg(unix)]
+mod unix {
     use crate::app::*;
     use std::os::unix::{ffi::OsStringExt, fs::symlink};
 
@@ -59,7 +59,10 @@ mod linux {
         let upper = fixture.path().join("Documents");
         let lower = fixture.path().join("documents");
         fs::create_dir(&upper).unwrap();
-        fs::create_dir(&lower).unwrap();
+        if let Err(error) = fs::create_dir(&lower) {
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            return;
+        }
         fs::write(upper.join("file"), [0; 9]).unwrap();
         fs::write(lower.join("file"), [0; 21]).unwrap();
         assert_eq!(scan(&upper, Some(&conn)).size_bytes, 9);
@@ -85,6 +88,14 @@ mod linux {
         let first = PathBuf::from(OsString::from_vec(b"/tmp/\xff".to_vec()));
         let second = PathBuf::from(OsString::from_vec(b"/tmp/\xfe".to_vec()));
         assert_ne!(normalize_path_key(&first), normalize_path_key(&second));
+    }
+
+    #[test]
+    fn cache_keys_preserve_case() {
+        assert_ne!(
+            normalize_path_key(Path::new("/tmp/Documents")),
+            normalize_path_key(Path::new("/tmp/documents"))
+        );
     }
 
     #[test]
@@ -155,7 +166,10 @@ mod linux {
         assert!(policy.check_deletion(&virtual_mount).is_err());
         assert!(policy.check_deletion(&root).is_err());
         assert!(policy.check_deletion(&root.join("direct")).is_ok());
+        #[cfg(target_os = "linux")]
         assert!(ScanPolicy::new(Path::new("/proc")).is_err());
+        #[cfg(target_os = "macos")]
+        assert!(ScanPolicy::new(Path::new("/dev")).is_err());
     }
 }
 
@@ -273,6 +287,7 @@ fn test_app() -> App {
         last_content_height: 10,
         user_moved_selection: false,
         pending_delete: None,
+        pending_open: None,
         is_deleting: false,
         deletion_tx,
         deletion_rx,
@@ -350,6 +365,34 @@ fn draws_chat_layout_in_all_states() {
     let text = buffer_text(&terminal);
     assert!(text.contains("Permission Required"));
     assert!(text.contains("bash"));
+}
+
+#[test]
+fn confirms_before_opening_files() {
+    let mut app = test_app();
+    app.focus = Focus::Explorer;
+    app.entries_state.select(Some(1));
+    app.open_selected();
+    assert_eq!(app.pending_open, Some(PathBuf::from("D:\\test\\file.bin")));
+
+    let backend = TestBackend::new(120, 40);
+    let mut terminal = Terminal::new(backend).unwrap();
+    terminal.draw(|frame| app.draw(frame)).unwrap();
+    let text = buffer_text(&terminal);
+    assert!(text.contains("Confirm Open"));
+    assert!(text.contains("Are you sure you want to open this file?"));
+    assert!(text.contains("file.bin"));
+    assert!(text.contains("Enter to open | Esc to cancel"));
+
+    let handled = app
+        .handle_key(crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Esc,
+            crossterm::event::KeyModifiers::NONE,
+        ))
+        .unwrap();
+    assert!(handled);
+    assert!(app.pending_open.is_none());
+    assert_eq!(app.status, "Open cancelled.");
 }
 
 #[test]

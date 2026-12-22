@@ -11,6 +11,8 @@
 
 # OS
 .DS_Store
+._*
+**/._*
 Thumbs.db
 
 # Application runtime data
