@@ -174,7 +174,6 @@ enum ChatRole {
 enum ChatPartKind {
     Text,
     Reasoning,
-    File,
     Tool,
 }
 
@@ -350,152 +349,51 @@ impl ChatState {
         self.messages.last_mut().expect("message was just pushed")
     }
 
-    fn apply_message_updated(&mut self, info: &Value) {
-        let Some(id) = info.get("id").and_then(Value::as_str) else {
-            return;
+    fn text_part_id(message_id: &str, ordinal: u64, kind: ChatPartKind) -> String {
+        let label = match kind {
+            ChatPartKind::Reasoning => "reasoning",
+            _ => "text",
         };
-
-        let role = match info.get("role").and_then(Value::as_str) {
-            Some("user") => ChatRole::User,
-            _ => ChatRole::Assistant,
-        };
-
-        if role == ChatRole::User {
-            if let Some(echo_id) = self.pending_echo_id.take() {
-                self.messages.retain(|message| message.id != echo_id);
-            }
-            self.pending_prompt_text.clear();
-        }
-
-        let error = error_message(info.get("error"));
-        let completed = info
-            .get("time")
-            .and_then(|time| time.get("completed"))
-            .is_some_and(|value| !value.is_null());
-
-        let message = self.message_mut(id, role);
-        message.role = role;
-        message.error = error;
-        message.completed = completed;
+        format!("{message_id}:{label}:{ordinal}")
     }
 
-    fn apply_part_updated(&mut self, part: &Value) {
-        let Some(id) = part.get("id").and_then(Value::as_str) else {
+    fn apply_text_started(&mut self, data: &Value, kind: ChatPartKind) {
+        let Some(message_id) = data.get("assistantMessageID").and_then(Value::as_str) else {
             return;
         };
-        let Some(message_id) = part.get("messageID").and_then(Value::as_str) else {
-            return;
-        };
-
-        let Some(part_kind) = part.get("type").and_then(Value::as_str) else {
-            return;
-        };
-
-        let (kind, text, tool) = match part_kind {
-            "text" => (
-                ChatPartKind::Text,
-                part.get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                None,
-            ),
-            "reasoning" => (
-                ChatPartKind::Reasoning,
-                part.get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string(),
-                None,
-            ),
-            "file" => (
-                ChatPartKind::File,
-                part.get("filename")
-                    .and_then(Value::as_str)
-                    .unwrap_or("attachment")
-                    .to_string(),
-                None,
-            ),
-            "tool" => {
-                let state = part.get("state").unwrap_or(&Value::Null);
-                let name = part
-                    .get("tool")
-                    .and_then(Value::as_str)
-                    .unwrap_or("tool")
-                    .to_string();
-                let status = state
-                    .get("status")
-                    .and_then(Value::as_str)
-                    .unwrap_or("pending")
-                    .to_string();
-                let title = state
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .filter(|title| !title.is_empty())
-                    .unwrap_or_else(|| {
-                        tool_input_summary(state.get("input").unwrap_or(&Value::Null))
-                    });
-                let error = state
-                    .get("error")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-
-                (
-                    ChatPartKind::Tool,
-                    String::new(),
-                    Some(ChatTool {
-                        name,
-                        status,
-                        title,
-                        error,
-                    }),
-                )
-            }
-            _ => return,
-        };
-
+        let ordinal = data.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
+        let part_id = Self::text_part_id(message_id, ordinal, kind);
         let message = self.message_mut(message_id, ChatRole::Assistant);
-        if let Some(existing) = message.parts.iter_mut().find(|part| part.id == id) {
-            existing.kind = kind;
-            existing.text = text;
-            existing.tool = tool;
-        } else {
+        if !message.parts.iter().any(|part| part.id == part_id) {
             message.parts.push(ChatPart {
-                id: id.to_string(),
+                id: part_id,
                 kind,
-                text,
-                tool,
+                text: String::new(),
+                tool: None,
             });
         }
     }
 
-    fn apply_part_delta(&mut self, properties: &Value) {
-        let Some(message_id) = properties.get("messageID").and_then(Value::as_str) else {
+    fn apply_text_delta(&mut self, data: &Value, kind: ChatPartKind) {
+        let Some(message_id) = data.get("assistantMessageID").and_then(Value::as_str) else {
             return;
         };
-        let Some(part_id) = properties.get("partID").and_then(Value::as_str) else {
+        let Some(delta) = data
+            .get("delta")
+            .and_then(Value::as_str)
+            .filter(|delta| !delta.is_empty())
+        else {
             return;
         };
-        let Some(delta) = properties.get("delta").and_then(Value::as_str) else {
-            return;
-        };
-        if delta.is_empty() {
-            return;
-        }
-
-        let kind = match properties.get("field").and_then(Value::as_str) {
-            Some("text") => ChatPartKind::Text,
-            Some("reasoning") => ChatPartKind::Reasoning,
-            _ => return,
-        };
-
+        let ordinal = data.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
+        let part_id = Self::text_part_id(message_id, ordinal, kind);
         let message = self.message_mut(message_id, ChatRole::Assistant);
         if let Some(existing) = message.parts.iter_mut().find(|part| part.id == part_id) {
+            existing.kind = kind;
             existing.text.push_str(delta);
         } else {
             message.parts.push(ChatPart {
-                id: part_id.to_string(),
+                id: part_id,
                 kind,
                 text: delta.to_string(),
                 tool: None,
@@ -503,30 +401,153 @@ impl ChatState {
         }
     }
 
-    fn apply_part_removed(&mut self, properties: &Value) {
-        let part_id = properties
-            .get("partID")
-            .and_then(Value::as_str)
-            .or_else(|| properties.get("id").and_then(Value::as_str));
-        let Some(part_id) = part_id else {
+    fn apply_text_ended(&mut self, data: &Value, kind: ChatPartKind) {
+        let Some(message_id) = data.get("assistantMessageID").and_then(Value::as_str) else {
             return;
         };
-
-        for message in &mut self.messages {
-            message.parts.retain(|part| part.id != part_id);
+        let Some(text) = data.get("text").and_then(Value::as_str) else {
+            return;
+        };
+        let ordinal = data.get("ordinal").and_then(Value::as_u64).unwrap_or(0);
+        let part_id = Self::text_part_id(message_id, ordinal, kind);
+        let message = self.message_mut(message_id, ChatRole::Assistant);
+        if let Some(existing) = message.parts.iter_mut().find(|part| part.id == part_id) {
+            existing.kind = kind;
+            existing.text = text.to_string();
+        } else {
+            message.parts.push(ChatPart {
+                id: part_id,
+                kind,
+                text: text.to_string(),
+                tool: None,
+            });
         }
     }
 
-    fn remove_message(&mut self, properties: &Value) {
-        let Some(id) = properties
-            .get("messageID")
+    fn tool_part_mut<'a>(
+        &'a mut self,
+        data: &Value,
+        fallback_name: &str,
+    ) -> Option<&'a mut ChatTool> {
+        let message_id = data.get("assistantMessageID").and_then(Value::as_str)?;
+        let tool_id = data.get("id").and_then(Value::as_str)?;
+        let part_id = format!("{message_id}:tool:{tool_id}");
+        let message = self.message_mut(message_id, ChatRole::Assistant);
+        let index = match message.parts.iter().position(|part| part.id == part_id) {
+            Some(index) => index,
+            None => {
+                message.parts.push(ChatPart {
+                    id: part_id,
+                    kind: ChatPartKind::Tool,
+                    text: String::new(),
+                    tool: Some(ChatTool {
+                        name: fallback_name.to_string(),
+                        status: "pending".to_string(),
+                        title: String::new(),
+                        error: None,
+                    }),
+                });
+                message.parts.len() - 1
+            }
+        };
+        Some(message.parts[index].tool.get_or_insert_with(|| ChatTool {
+            name: fallback_name.to_string(),
+            status: "pending".to_string(),
+            title: String::new(),
+            error: None,
+        }))
+    }
+
+    fn apply_tool_started(&mut self, data: &Value) {
+        let name = data.get("name").and_then(Value::as_str).unwrap_or("tool");
+        let Some(tool) = self.tool_part_mut(data, name) else {
+            return;
+        };
+        tool.name = name.to_string();
+        tool.status = "pending".to_string();
+        tool.error = None;
+    }
+
+    fn apply_tool_input_delta(&mut self, data: &Value) {
+        let Some(delta) = data
+            .get("delta")
             .and_then(Value::as_str)
-            .or_else(|| properties.get("id").and_then(Value::as_str))
+            .filter(|delta| !delta.is_empty())
         else {
             return;
         };
+        let Some(tool) = self.tool_part_mut(data, "tool") else {
+            return;
+        };
+        let mut title = tool.title.clone();
+        title.push_str(delta);
+        tool.title = truncate_text(&title, 160);
+    }
 
-        self.messages.retain(|message| message.id != id);
+    fn apply_tool_input_ended(&mut self, data: &Value) {
+        let raw = data.get("text").and_then(Value::as_str).unwrap_or("");
+        let title = serde_json::from_str::<Value>(raw)
+            .ok()
+            .map(|input| tool_input_summary(&input))
+            .filter(|title| !title.is_empty())
+            .unwrap_or_else(|| {
+                if raw.is_empty() {
+                    String::new()
+                } else {
+                    truncate_text(raw, 160)
+                }
+            });
+        let Some(tool) = self.tool_part_mut(data, "tool") else {
+            return;
+        };
+        if !title.is_empty() {
+            tool.title = title;
+        }
+    }
+
+    fn apply_tool_called(&mut self, data: &Value) {
+        let title = data
+            .get("input")
+            .map(tool_input_summary)
+            .filter(|title| !title.is_empty());
+        let Some(tool) = self.tool_part_mut(data, "tool") else {
+            return;
+        };
+        if let Some(title) = title {
+            tool.title = title;
+        }
+        tool.status = "running".to_string();
+        tool.error = None;
+    }
+
+    fn apply_tool_progress(&mut self, data: &Value) {
+        let Some(tool) = self.tool_part_mut(data, "tool") else {
+            return;
+        };
+        if !matches!(tool.status.as_str(), "completed" | "error") {
+            tool.status = "running".to_string();
+        }
+    }
+
+    fn apply_tool_finished(&mut self, data: &Value, status: &str) {
+        let error = if status == "error" {
+            error_message(data.get("error"))
+        } else {
+            None
+        };
+        let Some(tool) = self.tool_part_mut(data, "tool") else {
+            return;
+        };
+        tool.status = status.to_string();
+        tool.error = error;
+    }
+
+    fn complete_assistant_messages(&mut self) {
+        for message in &mut self.messages {
+            if message.role == ChatRole::Assistant {
+                message.completed = true;
+            }
+        }
     }
 
     fn update_usage(&mut self, info: &Value) {
@@ -552,12 +573,14 @@ impl ChatState {
         };
 
         let permission = properties
-            .get("permission")
+            .get("action")
+            .or_else(|| properties.get("permission"))
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string();
         let patterns = properties
-            .get("patterns")
+            .get("resources")
+            .or_else(|| properties.get("patterns"))
             .and_then(Value::as_array)
             .map(|patterns| {
                 patterns
@@ -628,10 +651,11 @@ enum ChatEvent {
     StreamConnected,
     StreamDisconnected(String),
     BusEvent(Value),
+    PromptAccepted,
     PromptFailed(String),
     AbortFinished(Result<(), String>),
     PermissionReplyFinished { result: Result<(), String> },
-    QuestionRejectFinished { result: Result<(), String> },
+    FormCancelFinished { result: Result<(), String> },
     SessionCreated(String),
     SessionCreateFailed(String),
 }
@@ -1175,16 +1199,6 @@ impl App {
                         let text = sanitize_chat_text(&format_tool_line(tool));
                         for wrapped in wrap_text(&text, width) {
                             lines.push(Line::from(Span::styled(wrapped, tool_style(&tool.status))));
-                        }
-                        had_visible_part = true;
-                    }
-                    ChatPartKind::File => {
-                        let text = format!("[file] {}", sanitize_chat_text(&part.text));
-                        for wrapped in wrap_text(&text, width) {
-                            lines.push(Line::from(Span::styled(
-                                wrapped,
-                                Style::default().fg(Color::Cyan),
-                            )));
                         }
                         had_visible_part = true;
                     }
@@ -1991,6 +2005,7 @@ impl App {
             return;
         };
         let client = runtime.client.clone();
+        let session_id = runtime.session_id.clone();
         let tx = self.chat_tx.clone();
 
         self.chat.permission = None;
@@ -2001,7 +2016,7 @@ impl App {
         };
 
         thread::spawn(move || {
-            let result = client.reply_permission(&id, reply);
+            let result = client.reply_permission(&session_id, &id, reply);
             let _ = tx.send(ChatEvent::PermissionReplyFinished { result });
         });
     }
@@ -2025,6 +2040,7 @@ impl App {
             return;
         };
         let client = runtime.client.clone();
+        let session_id = runtime.session_id.clone();
         let tx = self.chat_tx.clone();
 
         let mut pending = Vec::new();
@@ -2043,7 +2059,7 @@ impl App {
 
         thread::spawn(move || {
             for permission in pending {
-                let result = client.reply_permission(&permission.id, "once");
+                let result = client.reply_permission(&session_id, &permission.id, "once");
                 let _ = tx.send(ChatEvent::PermissionReplyFinished { result });
             }
         });
@@ -2060,14 +2076,17 @@ impl App {
             return;
         };
         let client = runtime.client.clone();
+        let session_id = runtime.session_id.clone();
         let tx = self.chat_tx.clone();
 
         let permission = properties
-            .get("permission")
+            .get("action")
+            .or_else(|| properties.get("permission"))
             .and_then(Value::as_str)
             .unwrap_or("permission");
         let patterns = properties
-            .get("patterns")
+            .get("resources")
+            .or_else(|| properties.get("patterns"))
             .and_then(Value::as_array)
             .map(|patterns| {
                 patterns
@@ -2088,7 +2107,7 @@ impl App {
 
         let id = id.to_string();
         thread::spawn(move || {
-            let result = client.reply_permission(&id, "once");
+            let result = client.reply_permission(&session_id, &id, "once");
             let _ = tx.send(ChatEvent::PermissionReplyFinished { result });
         });
     }
@@ -2165,6 +2184,10 @@ impl App {
                 }
             }
             ChatEvent::BusEvent(value) => self.handle_bus_event(value),
+            ChatEvent::PromptAccepted => {
+                self.chat.pending_echo_id = None;
+                self.chat.pending_prompt_text.clear();
+            }
             ChatEvent::PromptFailed(error) => {
                 self.chat.busy = false;
                 if let Some(echo_id) = self.chat.pending_echo_id.take() {
@@ -2191,7 +2214,7 @@ impl App {
                         .push_error(format!("Could not send permission reply: {error}"));
                 }
             }
-            ChatEvent::QuestionRejectFinished { result } => {
+            ChatEvent::FormCancelFinished { result } => {
                 if let Err(error) = result {
                     self.chat
                         .push_error(format!("Could not decline the assistant question: {error}"));
@@ -2220,14 +2243,18 @@ impl App {
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let properties = value.get("properties").cloned().unwrap_or(Value::Null);
+        let data = value.get("data").cloned().unwrap_or(Value::Null);
 
-        let is_our_session = match properties.get("sessionID").and_then(Value::as_str) {
+        let event_session = data
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .or_else(|| data.pointer("/form/sessionID").and_then(Value::as_str));
+        let is_our_session = match event_session {
             Some(event_session) => self
                 .chat
                 .runtime
                 .as_ref()
-                .is_some_and(|runtime| runtime.session_id == event_session),
+                .is_none_or(|runtime| runtime.session_id == event_session),
             None => true,
         };
         if !is_our_session {
@@ -2235,68 +2262,85 @@ impl App {
         }
 
         match event_type.as_str() {
-            "message.updated" => {
-                if let Some(info) = properties.get("info") {
-                    self.chat.apply_message_updated(info);
-                }
+            "session.execution.started" => {
+                self.chat.busy = true;
             }
-            "message.part.updated" => {
-                if let Some(part) = properties.get("part") {
-                    self.chat.apply_part_updated(part);
-                }
-            }
-            "message.part.delta" => self.chat.apply_part_delta(&properties),
-            "message.part.removed" => self.chat.apply_part_removed(&properties),
-            "message.removed" => self.chat.remove_message(&properties),
-            "session.updated" => {
-                if let Some(info) = properties.get("info") {
-                    self.chat.update_usage(info);
-                }
-            }
-            "session.status" => {
-                let status = properties
-                    .get("status")
-                    .and_then(|status| status.get("type"))
-                    .and_then(Value::as_str);
-                match status {
-                    Some("busy") => self.chat.busy = true,
-                    Some("idle") => {
-                        self.chat.busy = false;
-                        if self.chat.permission.is_none() {
-                            self.chat.status = "Ready.".to_string();
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            "session.idle" => {
+            "session.execution.succeeded" => {
                 self.chat.busy = false;
+                self.chat.complete_assistant_messages();
+                self.chat.pending_echo_id = None;
+                self.chat.pending_prompt_text.clear();
                 if self.chat.permission.is_none() {
                     self.chat.status = "Ready.".to_string();
                 }
             }
-            "session.error" => {
-                let message = error_message(properties.get("error"))
+            "session.execution.failed" => {
+                let message = error_message(data.get("error"))
                     .unwrap_or_else(|| "unknown session error".to_string());
                 self.chat.busy = false;
+                self.chat.complete_assistant_messages();
+                self.chat.pending_echo_id = None;
+                self.chat.pending_prompt_text.clear();
                 self.chat.status = "The assistant reported an error.".to_string();
                 self.chat.push_error(message);
             }
-            "permission.asked" => {
-                if self.chat.yolo {
-                    self.auto_accept_permission(&properties);
-                } else {
-                    self.chat.enqueue_permission(&properties);
+            "session.execution.interrupted" => {
+                self.chat.busy = false;
+                self.chat.complete_assistant_messages();
+                self.chat.pending_echo_id = None;
+                self.chat.pending_prompt_text.clear();
+                self.chat.status = "Response interrupted.".to_string();
+            }
+            "session.step.started" => {
+                if let Some(message_id) = data.get("assistantMessageID").and_then(Value::as_str) {
+                    let message = self.chat.message_mut(message_id, ChatRole::Assistant);
+                    message.completed = false;
                 }
             }
-
-            "question.asked" => self.handle_question_asked(&properties),
+            "session.step.failed" => {
+                if let Some(message_id) = data.get("assistantMessageID").and_then(Value::as_str)
+                    && let Some(error) = error_message(data.get("error"))
+                {
+                    let message = self.chat.message_mut(message_id, ChatRole::Assistant);
+                    message.error = Some(error);
+                    message.completed = true;
+                }
+            }
+            "session.text.started" => self.chat.apply_text_started(&data, ChatPartKind::Text),
+            "session.text.delta" => self.chat.apply_text_delta(&data, ChatPartKind::Text),
+            "session.text.ended" => self.chat.apply_text_ended(&data, ChatPartKind::Text),
+            "session.reasoning.started" => {
+                self.chat.apply_text_started(&data, ChatPartKind::Reasoning);
+            }
+            "session.reasoning.delta" => {
+                self.chat.apply_text_delta(&data, ChatPartKind::Reasoning);
+            }
+            "session.reasoning.ended" => {
+                self.chat.apply_text_ended(&data, ChatPartKind::Reasoning);
+            }
+            "session.tool.input.started" => self.chat.apply_tool_started(&data),
+            "session.tool.input.delta" => self.chat.apply_tool_input_delta(&data),
+            "session.tool.input.ended" => self.chat.apply_tool_input_ended(&data),
+            "session.tool.called" => self.chat.apply_tool_called(&data),
+            "session.tool.progress" => self.chat.apply_tool_progress(&data),
+            "session.tool.success" => self.chat.apply_tool_finished(&data, "completed"),
+            "session.tool.failed" => self.chat.apply_tool_finished(&data, "error"),
+            "session.usage.updated" => self.chat.update_usage(&data),
+            "permission.asked" => {
+                if self.chat.yolo {
+                    self.auto_accept_permission(&data);
+                } else {
+                    self.chat.enqueue_permission(&data);
+                }
+            }
+            "form.created" => self.handle_form_created(&data),
             _ => {}
         }
     }
 
-    fn handle_question_asked(&mut self, properties: &Value) {
-        let id = properties
+    fn handle_form_created(&mut self, data: &Value) {
+        let form = data.get("form").unwrap_or(data);
+        let id = form
             .get("id")
             .and_then(Value::as_str)
             .unwrap_or_default()
@@ -2304,12 +2348,23 @@ impl App {
         if id.is_empty() {
             return;
         }
+        let session_id = form
+            .get("sessionID")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .or_else(|| {
+                self.chat
+                    .runtime
+                    .as_ref()
+                    .map(|runtime| runtime.session_id.clone())
+            })
+            .unwrap_or_default();
+        if session_id.is_empty() {
+            return;
+        }
 
-        let question = properties
-            .get("questions")
-            .and_then(Value::as_array)
-            .and_then(|questions| questions.first())
-            .and_then(|question| question.get("question"))
+        let question = form
+            .get("title")
             .and_then(Value::as_str)
             .unwrap_or("The assistant asked a question.");
 
@@ -2323,8 +2378,8 @@ impl App {
         let client = runtime.client.clone();
         let tx = self.chat_tx.clone();
         thread::spawn(move || {
-            let result = client.reject_question(&id);
-            let _ = tx.send(ChatEvent::QuestionRejectFinished { result });
+            let result = client.cancel_form(&session_id, &id);
+            let _ = tx.send(ChatEvent::FormCancelFinished { result });
         });
     }
 
@@ -2371,9 +2426,14 @@ impl App {
         self.chat.pending_prompt_text = text.clone();
 
         thread::spawn(move || {
-            let texts = vec![context, text];
-            if let Err(error) = client.prompt_async(&session_id, model.as_ref(), &texts) {
-                let _ = tx.send(ChatEvent::PromptFailed(error));
+            let prompt = format!("{context}\n\n{text}");
+            match client.prompt_async(&session_id, model.as_ref(), &prompt) {
+                Ok(()) => {
+                    let _ = tx.send(ChatEvent::PromptAccepted);
+                }
+                Err(error) => {
+                    let _ = tx.send(ChatEvent::PromptFailed(error));
+                }
             }
         });
     }
@@ -3192,8 +3252,15 @@ fn error_message(error: Option<&Value>) -> Option<String> {
     if error.is_null() {
         return None;
     }
+    if let Some(message) = error.as_str() {
+        return (!message.is_empty()).then(|| message.to_string());
+    }
 
-    let name = error.get("name").and_then(Value::as_str).unwrap_or("error");
+    let name = error
+        .get("type")
+        .or_else(|| error.get("name"))
+        .and_then(Value::as_str)
+        .unwrap_or("error");
     let message = error
         .pointer("/data/message")
         .and_then(Value::as_str)

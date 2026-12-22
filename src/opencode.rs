@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     env,
     ffi::OsStr,
     hash::{BuildHasher, Hasher},
@@ -110,7 +111,7 @@ impl OpencodeClient {
 
     pub fn health(&self) -> Result<Value, String> {
         let response = self
-            .with_auth(self.agent.get(&self.url("/global/health")))
+            .with_auth(self.agent.get(&self.url("/api/info")))
             .timeout(HEALTH_TIMEOUT)
             .call()
             .map_err(describe_ureq_error)?;
@@ -144,62 +145,27 @@ impl OpencodeClient {
             .map_err(describe_ureq_error)
     }
 
+    pub fn delete_empty(&self, path: &str) -> Result<(), String> {
+        self.with_auth(self.agent.delete(&self.url(path)))
+            .timeout(REQUEST_TIMEOUT)
+            .call()
+            .map(|_| ())
+            .map_err(describe_ureq_error)
+    }
+
     pub fn fetch_models(&self) -> Result<Vec<ModelChoice>, String> {
-        let value = self.get_json("/config/providers")?;
-        let providers = value
-            .get("providers")
+        let provider_names = self
+            .get_json("/api/provider")
+            .ok()
+            .and_then(|value| value.get("data").cloned())
+            .and_then(|data| parse_provider_names(&data))
+            .unwrap_or_default();
+        let value = self.get_json("/api/model")?;
+        let models = value
+            .get("data")
             .and_then(Value::as_array)
-            .ok_or_else(|| "provider response did not contain a providers array".to_string())?;
-
-        let mut models = Vec::new();
-        for provider in providers {
-            let provider_id = provider
-                .get("id")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string();
-            if provider_id.is_empty() {
-                continue;
-            }
-
-            let provider_name = provider
-                .get("name")
-                .and_then(Value::as_str)
-                .unwrap_or(&provider_id)
-                .to_string();
-
-            let Some(provider_models) = provider.get("models").and_then(Value::as_object) else {
-                continue;
-            };
-
-            for (model_id, model) in provider_models {
-                let model_name = model
-                    .get("name")
-                    .and_then(Value::as_str)
-                    .unwrap_or(model_id)
-                    .to_string();
-
-                models.push(ModelChoice {
-                    provider_id: provider_id.clone(),
-                    provider_name: provider_name.clone(),
-                    model_id: model_id.clone(),
-                    model_name,
-                });
-            }
-        }
-
-        models.sort_by(|left, right| {
-            left.provider_id
-                .to_lowercase()
-                .cmp(&right.provider_id.to_lowercase())
-                .then_with(|| {
-                    left.model_id
-                        .to_lowercase()
-                        .cmp(&right.model_id.to_lowercase())
-                })
-        });
-
-        Ok(models)
+            .ok_or_else(|| "model response did not contain a data array".to_string())?;
+        Ok(parse_models(models, &provider_names))
     }
 
     pub fn create_session(
@@ -209,65 +175,153 @@ impl OpencodeClient {
     ) -> Result<String, String> {
         let mut body = json!({ "title": title });
         if let Some(model) = model {
-            body["model"] = json!({
-                "id": model.model_id,
-                "providerID": model.provider_id,
-            });
+            body["model"] = model_ref(model);
         }
 
-        let response = self.post_json("/session", &body)?;
+        let response = self.post_json("/api/session", &body)?;
         response
-            .get("id")
+            .pointer("/data/id")
+            .or_else(|| response.get("id"))
             .and_then(Value::as_str)
             .map(str::to_string)
             .ok_or_else(|| "session response did not contain an id".to_string())
+    }
+
+    pub fn switch_model(&self, session_id: &str, model: &ModelChoice) -> Result<(), String> {
+        let body = json!({ "model": model_ref(model) });
+        self.post_json(&format!("/api/session/{session_id}/model"), &body)
+            .map(|_| ())
     }
 
     pub fn prompt_async(
         &self,
         session_id: &str,
         model: Option<&ModelChoice>,
-        texts: &[String],
+        text: &str,
     ) -> Result<(), String> {
-        let parts = texts
-            .iter()
-            .map(|text| json!({ "type": "text", "text": text }))
-            .collect::<Vec<_>>();
-
-        let mut body = json!({ "parts": parts });
         if let Some(model) = model {
-            body["model"] = json!({
-                "providerID": model.provider_id,
-                "modelID": model.model_id,
-            });
+            self.switch_model(session_id, model)?;
         }
-
-        self.post_json(&format!("/session/{session_id}/prompt_async"), &body)
+        let body = json!({ "text": text });
+        self.post_json(&format!("/api/session/{session_id}/prompt"), &body)
             .map(|_| ())
     }
 
     pub fn abort(&self, session_id: &str) -> Result<(), String> {
-        self.post_empty(&format!("/session/{session_id}/abort"))
+        self.post_empty(&format!("/api/session/{session_id}/interrupt"))
     }
 
-    pub fn reply_permission(&self, request_id: &str, reply: &str) -> Result<(), String> {
-        let body = json!({ "reply": reply });
-        self.post_json(&format!("/permission/{request_id}/reply"), &body)
-            .map(|_| ())
+    pub fn reply_permission(
+        &self,
+        session_id: &str,
+        request_id: &str,
+        reply: &str,
+    ) -> Result<(), String> {
+        let body = json!({ "decision": reply });
+        self.post_json(
+            &format!("/api/session/{session_id}/permission/{request_id}/reply"),
+            &body,
+        )
+        .map(|_| ())
     }
 
-    pub fn reject_question(&self, request_id: &str) -> Result<(), String> {
-        self.post_empty(&format!("/question/{request_id}/reject"))
+    pub fn cancel_form(&self, session_id: &str, form_id: &str) -> Result<(), String> {
+        self.delete_empty(&format!("/api/session/{session_id}/form/{form_id}"))
     }
 
     pub fn open_event_stream(&self) -> Result<Box<dyn BufRead + Send>, String> {
         let response = self
-            .with_auth(self.agent.get(&self.url("/event")))
+            .with_auth(self.agent.get(&self.url("/api/event")))
+            .set("Accept", "text/event-stream")
             .call()
             .map_err(describe_ureq_error)?;
         let reader = response.into_reader();
         Ok(Box::new(BufReader::new(reader)))
     }
+}
+
+fn model_ref(model: &ModelChoice) -> Value {
+    json!({
+        "id": model.model_id,
+        "providerID": model.provider_id,
+    })
+}
+
+fn parse_provider_names(data: &Value) -> Option<HashMap<String, String>> {
+    let providers = data.as_array()?;
+    let mut names = HashMap::new();
+    for provider in providers {
+        let Some(id) = provider
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let name = provider
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .unwrap_or(id);
+        names.insert(id.to_string(), name.to_string());
+    }
+    Some(names)
+}
+
+fn parse_models(models: &[Value], provider_names: &HashMap<String, String>) -> Vec<ModelChoice> {
+    let mut result = Vec::new();
+    for model in models {
+        if !model
+            .get("enabled")
+            .and_then(Value::as_bool)
+            .unwrap_or(true)
+        {
+            continue;
+        }
+        let Some(provider_id) = model
+            .get("providerID")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let Some(model_id) = model
+            .get("modelID")
+            .and_then(Value::as_str)
+            .or_else(|| model.get("id").and_then(Value::as_str))
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let model_name = model
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .unwrap_or(model_id);
+        let provider_name = provider_names
+            .get(provider_id)
+            .map(String::as_str)
+            .unwrap_or(provider_id);
+
+        result.push(ModelChoice {
+            provider_id: provider_id.to_string(),
+            provider_name: provider_name.to_string(),
+            model_id: model_id.to_string(),
+            model_name: model_name.to_string(),
+        });
+    }
+
+    result.sort_by(|left, right| {
+        left.provider_id
+            .to_lowercase()
+            .cmp(&right.provider_id.to_lowercase())
+            .then_with(|| {
+                left.model_id
+                    .to_lowercase()
+                    .cmp(&right.model_id.to_lowercase())
+            })
+    });
+    result
 }
 
 fn read_json(response: ureq::Response) -> Result<Value, String> {
@@ -335,7 +389,13 @@ impl OpencodeServer {
             "Basic {}",
             base64_encode(format!("opencode:{password}").as_bytes())
         ));
-        let mut command = executable.command(&["serve", "--port", &port.to_string()]);
+        let mut command = executable.command(&[
+            "serve",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+        ]);
         command
             .current_dir(cwd)
             .env("OPENCODE_SERVER_USERNAME", "opencode")
@@ -497,9 +557,10 @@ fn wait_for_health(
     let deadline = Instant::now() + SERVER_START_TIMEOUT;
 
     loop {
-        if let Ok(health) = client.health() {
-            return Ok(health);
-        }
+        let last_error = match client.health() {
+            Ok(health) => return Ok(health),
+            Err(error) => error,
+        };
 
         if let Some(Some(status)) = child.as_mut().and_then(|child| child.try_wait().ok()) {
             return Err(format!(
@@ -509,7 +570,7 @@ fn wait_for_health(
 
         if Instant::now() >= deadline {
             return Err(format!(
-                "opencode serve did not become ready within {} seconds",
+                "opencode serve did not become ready within {} seconds: {last_error}",
                 SERVER_START_TIMEOUT.as_secs()
             ));
         }
@@ -686,6 +747,42 @@ mod tests {
     }
 
     #[test]
+    fn parses_v2_models_and_provider_names() {
+        let provider_names = parse_provider_names(&json!([
+            {"id": "opencode-go", "name": "OpenCode Go"},
+            {"id": "openai", "name": "OpenAI"}
+        ]))
+        .unwrap();
+        let models = parse_models(
+            json!([
+                {
+                    "id": "deepseek-v4.1-flash",
+                    "modelID": "deepseek-v4.1-flash",
+                    "providerID": "opencode-go",
+                    "name": "DeepSeek V4.1 Flash",
+                    "enabled": true
+                },
+                {
+                    "id": "disabled-model",
+                    "modelID": "disabled-model",
+                    "providerID": "openai",
+                    "name": "Disabled",
+                    "enabled": false
+                }
+            ])
+            .as_array()
+            .unwrap(),
+            &provider_names,
+        );
+
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].provider_id, "opencode-go");
+        assert_eq!(models[0].provider_name, "OpenCode Go");
+        assert_eq!(models[0].model_id, "deepseek-v4.1-flash");
+        assert_eq!(models[0].model_name, "DeepSeek V4.1 Flash");
+    }
+
+    #[test]
     #[ignore = "starts a local opencode server and makes a model request"]
     fn opencode_round_trip() {
         let cwd = env::current_dir().unwrap();
@@ -736,32 +833,50 @@ mod tests {
             .prompt_async(
                 &session,
                 Some(&model),
-                &[
-                    "Storage Analytics context: integration test".to_string(),
-                    "Reply with exactly: OK".to_string(),
-                ],
+                "Storage Analytics context: integration test\n\nReply with exactly: OK",
             )
             .expect("send prompt");
         eprintln!("[test] prompt sent");
 
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut saw_text = false;
-        let mut saw_idle = false;
+        let mut saw_completed = false;
         while Instant::now() < deadline {
             let Ok(event) = rx.recv_timeout(Duration::from_millis(500)) else {
                 continue;
             };
-            if event.contains("\"text\":\"OK\"") {
+            let Ok(value) = serde_json::from_str::<Value>(&event) else {
+                continue;
+            };
+            let event_type = value.get("type").and_then(Value::as_str).unwrap_or("");
+            let data = value.get("data").unwrap_or(&Value::Null);
+            if event_type == "session.text.ended"
+                && data
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .is_some_and(|text| text.trim() == "OK")
+            {
                 saw_text = true;
             }
-            if event.contains("session.idle") && event.contains(&session) {
-                saw_idle = true;
+            if event_type == "session.text.delta"
+                && data
+                    .get("delta")
+                    .and_then(Value::as_str)
+                    .is_some_and(|delta| delta.contains("OK"))
+            {
+                saw_text = true;
+            }
+            if event_type == "session.execution.succeeded"
+                && data.get("sessionID").and_then(Value::as_str) == Some(session.as_str())
+            {
+                saw_completed = true;
                 break;
             }
         }
-        eprintln!("[test] saw_text={saw_text} saw_idle={saw_idle}");
+        eprintln!("[test] saw_text={saw_text} saw_completed={saw_completed}");
 
         assert!(saw_text, "the assistant response was not observed");
-        assert!(saw_idle, "the session never became idle");
+        assert!(saw_completed, "the session never completed");
+        client.abort(&session).expect("interrupt idle session");
     }
 }

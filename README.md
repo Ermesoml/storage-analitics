@@ -16,7 +16,7 @@ an embedded OpenCode AI assistant.
 
 ## AI chat
 
-The chat pane connects to an OpenCode server started by the app. It uses your
+The chat pane connects to an OpenCode v2 server started by the app. It uses your
 existing OpenCode configuration and providers, so every model you already have
 configured is available from the model picker.
 
@@ -66,7 +66,7 @@ generated basic-auth password. You can override this behavior with environment
 variables:
 
 - `OPENCODE_BIN`: path to the OpenCode executable if it is not on `PATH`.
-- `OPENCODE_SERVER_URL`: connect to an already-running OpenCode server instead
+- `OPENCODE_SERVER_URL`: connect to an already-running OpenCode v2 server instead
   of starting one (for example `http://127.0.0.1:4096`). If the external server
   uses HTTP basic auth, set `OPENCODE_SERVER_USERNAME` and
   `OPENCODE_SERVER_PASSWORD` as well.
@@ -97,7 +97,7 @@ variables:
 - The cache database is stored in the current working directory as `storage_analytics_cache.sqlite3`.
 - The cache contains local directory paths, sizes, and timestamps. Keep it and its SQLite journal files private; they are excluded from Git.
 - The folder fingerprint is metadata-based so the cache stays fast; a refresh updates the stored values when folder listings no longer match the cache.
-- OpenCode's interactive question prompts are not implemented in the embedded
+- OpenCode's interactive form prompts are not implemented in the embedded
   chat yet; such prompts are declined so the assistant can continue with a
   normal chat message.
 

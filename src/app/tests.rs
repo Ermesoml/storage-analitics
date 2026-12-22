@@ -446,31 +446,108 @@ fn splits_text_at_character_index() {
 #[test]
 fn applies_streamed_text_deltas() {
     let mut chat = ChatState::new();
-    chat.apply_message_updated(&json!({
-        "id": "msg_1",
-        "role": "assistant",
-        "time": {}
-    }));
-    chat.apply_part_updated(&json!({
-        "id": "prt_1",
-        "messageID": "msg_1",
-        "type": "text",
-        "text": ""
-    }));
-    chat.apply_part_delta(&json!({
-        "messageID": "msg_1",
-        "partID": "prt_1",
-        "field": "text",
-        "delta": "Hel"
-    }));
-    chat.apply_part_delta(&json!({
-        "messageID": "msg_1",
-        "partID": "prt_1",
-        "field": "text",
-        "delta": "lo"
-    }));
+    chat.apply_text_started(
+        &json!({"assistantMessageID": "msg_1", "ordinal": 0}),
+        ChatPartKind::Text,
+    );
+    chat.apply_text_delta(
+        &json!({"assistantMessageID": "msg_1", "ordinal": 0, "delta": "Hel"}),
+        ChatPartKind::Text,
+    );
+    chat.apply_text_delta(
+        &json!({"assistantMessageID": "msg_1", "ordinal": 0, "delta": "lo"}),
+        ChatPartKind::Text,
+    );
 
     assert_eq!(chat.messages[0].parts[0].text, "Hello");
+}
+
+#[test]
+fn handles_v2_session_events_and_tools() {
+    let mut app = test_app();
+    app.chat.messages.clear();
+    app.chat.busy = true;
+
+    app.handle_bus_event(
+        json!({"type": "session.execution.started", "data": {"sessionID": "ses_test"}}),
+    );
+    app.handle_bus_event(json!({
+        "type": "session.step.started",
+        "data": {"sessionID": "ses_test", "assistantMessageID": "msg_a"}
+    }));
+    app.handle_bus_event(json!({
+        "type": "session.reasoning.started",
+        "data": {"sessionID": "ses_test", "assistantMessageID": "msg_a", "ordinal": 0}
+    }));
+    app.handle_bus_event(json!({
+        "type": "session.reasoning.delta",
+        "data": {"sessionID": "ses_test", "assistantMessageID": "msg_a", "ordinal": 0, "delta": "think"}
+    }));
+    app.handle_bus_event(json!({
+        "type": "session.tool.input.started",
+        "data": {"sessionID": "ses_test", "assistantMessageID": "msg_a", "id": "call_1", "name": "read"}
+    }));
+    app.handle_bus_event(json!({
+        "type": "session.tool.called",
+        "data": {
+            "sessionID": "ses_test",
+            "assistantMessageID": "msg_a",
+            "id": "call_1",
+            "input": {"path": "/tmp/file"}
+        }
+    }));
+    app.handle_bus_event(json!({
+        "type": "session.tool.success",
+        "data": {"sessionID": "ses_test", "assistantMessageID": "msg_a", "id": "call_1"}
+    }));
+    app.handle_bus_event(json!({
+        "type": "session.text.started",
+        "data": {"sessionID": "ses_test", "assistantMessageID": "msg_a", "ordinal": 0}
+    }));
+    app.handle_bus_event(json!({
+        "type": "session.text.delta",
+        "data": {"sessionID": "ses_test", "assistantMessageID": "msg_a", "ordinal": 0, "delta": "Hello"}
+    }));
+    app.handle_bus_event(json!({
+        "type": "session.usage.updated",
+        "data": {
+            "sessionID": "ses_test",
+            "cost": 0.01,
+            "tokens": {"input": 10, "output": 2, "reasoning": 3, "cache": {"read": 0, "write": 0}}
+        }
+    }));
+    app.handle_bus_event(
+        json!({"type": "session.execution.succeeded", "data": {"sessionID": "ses_test"}}),
+    );
+
+    assert!(!app.chat.busy);
+    assert_eq!(app.chat.status, "Ready.");
+    assert_eq!(app.chat.session_cost, 0.01);
+    assert_eq!(app.chat.session_tokens, 15);
+    let message = app
+        .chat
+        .messages
+        .iter()
+        .find(|message| message.id == "msg_a")
+        .unwrap();
+    assert!(message.completed);
+    assert_eq!(message.parts[0].kind, ChatPartKind::Reasoning);
+    assert_eq!(message.parts[0].text, "think");
+    let tool = message
+        .parts
+        .iter()
+        .find(|part| part.kind == ChatPartKind::Tool)
+        .and_then(|part| part.tool.as_ref())
+        .unwrap();
+    assert_eq!(tool.name, "read");
+    assert_eq!(tool.status, "completed");
+    assert_eq!(tool.title, "/tmp/file");
+    let text = message
+        .parts
+        .iter()
+        .find(|part| part.kind == ChatPartKind::Text)
+        .unwrap();
+    assert_eq!(text.text, "Hello");
 }
 
 #[test]
@@ -491,19 +568,36 @@ fn queues_permission_requests() {
     chat.enqueue_permission(&json!({
         "id": "per_1",
         "sessionID": "ses_1",
-        "permission": "bash",
-        "patterns": ["rm -rf"]
+        "action": "bash",
+        "resources": ["rm -rf"]
     }));
     chat.enqueue_permission(&json!({
         "id": "per_2",
         "sessionID": "ses_1",
-        "permission": "edit",
-        "patterns": ["src/main.rs"]
+        "action": "edit",
+        "resources": ["src/main.rs"]
     }));
 
     assert_eq!(chat.permission.as_ref().unwrap().id, "per_1");
+    assert_eq!(chat.permission.as_ref().unwrap().permission, "bash");
+    assert_eq!(chat.permission.as_ref().unwrap().patterns, ["rm -rf"]);
     chat.activate_next_permission();
     assert_eq!(chat.permission.as_ref().unwrap().id, "per_2");
+}
+
+#[test]
+fn formats_v2_structured_errors() {
+    assert_eq!(
+        error_message(Some(&json!({
+            "type": "ProviderAuthError",
+            "message": "invalid credentials"
+        }))),
+        Some("ProviderAuthError: invalid credentials".to_string())
+    );
+    assert_eq!(
+        error_message(Some(&json!("plain error"))),
+        Some("plain error".to_string())
+    );
 }
 
 #[test]
